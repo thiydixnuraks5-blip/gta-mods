@@ -1,0 +1,120 @@
+name: Build mods
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write source files
+        run: |
+          cat > silencer.cpp <<'END'
+          #include <mod/amlmod.h>
+          #include <mod/logger.h>
+
+          MYMOD(com.user.gtasa.silencer, AllGunsSilencer, 0.1, User)
+
+          // eWeaponType: 22..34 = pistols, shotguns, SMGs, rifles, sniper
+          constexpr int WEAPON_SILENCED = 23;
+
+          DECL_HOOKv(WeaponFire, void* self, int weaponType, void* entity, int audioEventId)
+          {
+              if (weaponType >= 22 && weaponType <= 34) weaponType = WEAPON_SILENCED;
+              WeaponFire(self, weaponType, entity, audioEventId);
+          }
+
+          extern "C" void OnModLoad()
+          {
+              logger->SetTag("AllGunsSilencer");
+
+              void* hGTASA = aml->GetLibHandle("libGTASA.so");
+              if (!hGTASA) { logger->Error("libGTASA.so not found"); return; }
+
+              uintptr_t addr = aml->GetSym(hGTASA,
+                  "_ZN20CAEWeaponAudioEntity10WeaponFireE11eWeaponTypeP9CPhysicali");
+              if (!addr) { logger->Error("WeaponFire symbol not found"); return; }
+
+              HOOK(WeaponFire, addr);
+              logger->Info("Loaded");
+          }
+          END
+          cat > tough.cpp <<'END'
+          #include <mod/amlmod.h>
+          #include <mod/logger.h>
+
+          MYMOD(com.user.gtasa.toughpeds, ToughPeds, 0.1, User)
+
+          constexpr float HEALTH_MULTIPLIER = 100.0f;
+          constexpr int PIECE_TORSO = 3, PIECE_HEAD = 9;
+
+          struct DamageCalculator
+          {
+              void* damager;
+              float damage;
+              int bodyPart;
+              int weaponType;
+          };
+
+          void* (*FindPlayerPed)(int);
+
+          DECL_HOOKv(ComputeDamageResponse, DamageCalculator* self, void* ped, void* response, bool speak)
+          {
+              if (ped == FindPlayerPed(0) || ped == FindPlayerPed(1))
+              {
+                  ComputeDamageResponse(self, ped, response, speak);
+                  return;
+              }
+
+              float oldDamage = self->damage;
+              int oldPart = self->bodyPart;
+              self->damage /= HEALTH_MULTIPLIER;
+              if (self->bodyPart == PIECE_HEAD) self->bodyPart = PIECE_TORSO; // no instant headshot kill
+              ComputeDamageResponse(self, ped, response, speak);
+              self->damage = oldDamage;
+              self->bodyPart = oldPart;
+          }
+
+          extern "C" void OnModLoad()
+          {
+              logger->SetTag("ToughPeds");
+
+              void* hGTASA = aml->GetLibHandle("libGTASA.so");
+              if (!hGTASA) { logger->Error("libGTASA.so not found"); return; }
+
+              FindPlayerPed = (void* (*)(int))aml->GetSym(hGTASA, "_Z13FindPlayerPedi");
+              uintptr_t addr = aml->GetSym(hGTASA,
+                  "_ZN28CPedDamageResponseCalculator21ComputeDamageResponseEP4CPedR18CPedDamageResponseb");
+              if (!FindPlayerPed || !addr) { logger->Error("Symbol not found"); return; }
+
+              HOOK(ComputeDamageResponse, addr);
+              logger->Info("Loaded");
+          }
+          END
+          cat > Android.mk <<'END'
+          LOCAL_PATH := $(call my-dir)
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := AllGunsSilencer
+          LOCAL_SRC_FILES := silencer.cpp mod/logger.cpp
+          LOCAL_C_INCLUDES := $(LOCAL_PATH)
+          LOCAL_CPPFLAGS := -std=c++17 -O2 -DNDEBUG
+          LOCAL_LDLIBS := -llog
+          include $(BUILD_SHARED_LIBRARY)
+          include $(CLEAR_VARS)
+          LOCAL_MODULE := ToughPeds
+          LOCAL_SRC_FILES := tough.cpp mod/logger.cpp
+          LOCAL_C_INCLUDES := $(LOCAL_PATH)
+          LOCAL_CPPFLAGS := -std=c++17 -O2 -DNDEBUG
+          LOCAL_LDLIBS := -llog
+          include $(BUILD_SHARED_LIBRARY)
+          END
+          wget -q -O aml.zip https://github.com/RusJJ/AndroidModLoader/archive/refs/heads/main.zip
+          unzip -q aml.zip
+          cp -r AndroidModLoader-main/mod ./mod
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r25c
+      - name: Compile
+        run: ${{ steps.ndk.outputs.ndk-path }}/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk APP_ABI=armeabi-v7a APP_PLATFORM=android-21 APP_STL=c++_static
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mods
+          path: libs/armeabi-v7a/*.so
